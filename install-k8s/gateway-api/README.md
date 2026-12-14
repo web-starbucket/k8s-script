@@ -125,7 +125,19 @@ kubectl apply -f examples/gateway-http.yaml
 bash ensure-envoy-loadbalancer.sh
 ```
 
-脚本会 apply `eg-proxy-loadbalancer.yaml`（同一 `EnvoyProxy/eg-proxy`），并给数据面 Service 加上 annotation `metallb.universe.tf/loadBalancerIPs`。
+脚本会 apply `eg-proxy-loadbalancer.yaml`（同一 `EnvoyProxy/eg-proxy`），并给数据面 Service 加上 annotation `metallb.io/loadBalancerIPs`。
+
+⚠️ **`eg-proxy.yaml` 与 `eg-proxy-loadbalancer.yaml` 定义的是同一个对象**
+`EnvoyProxy/envoy-gateway-system/eg-proxy`，只有 `envoyService.type` 不同（NodePort ↔ LoadBalancer）。
+**两者互斥，后 apply 的覆盖现网**：本集群当前用 LoadBalancer + VIP `172.16.10.250`，
+误 apply `eg-proxy.yaml` 会把数据面 Service 改回 NodePort、MetalLB 停止通告 VIP，
+→ 所有 `https://*.obsbot.lan` 入口立即中断。apply 前先核对现网用的是哪套：
+
+```bash
+kubectl -n envoy-gateway-system get envoyproxy eg-proxy \
+  -o jsonpath='{"type="}{.spec.provider.kubernetes.envoyService.type}{"  policy="}{.spec.provider.kubernetes.envoyService.externalTrafficPolicy}{"\n"}'
+kubectl -n envoy-gateway-system get svc -o wide     # EXTERNAL-IP 应为 172.16.10.250
+```
 
 期望：
 
@@ -142,14 +154,14 @@ HTTPS：Secret `default/star.obsbot.lan` 已存在时 apply `examples/gateway-ht
 同时改三处为同一 IP：
 
 1. `install-k8s/metallb/ipaddresspool.yaml` 的 `addresses`
-2. `install-k8s/gateway-api/eg-proxy-loadbalancer.yaml` 的 `metallb.universe.tf/loadBalancerIPs`
+2. `install-k8s/gateway-api/eg-proxy-loadbalancer.yaml` 的 `metallb.io/loadBalancerIPs`
 3. 环境变量 `LB_IP`（可选）：`LB_IP=172.16.10.201 bash ensure-envoy-loadbalancer.sh`
 
 #### 注意（踩过的坑）
 
 | 不要 | 原因 |
 |------|------|
-| 同时写 `spec.loadBalancerIP` 和 annotation `metallb.universe.tf/loadBalancerIPs` | MetalLB 报错，EXTERNAL-IP 永远 pending |
+| 同时写 `spec.loadBalancerIP` 和 annotation `metallb.io/loadBalancerIPs` | MetalLB 报错，EXTERNAL-IP 永远 pending |
 | 写 `loadBalancerClass: metallb` | MetalLB v0.14 原生 manifest **没有** LoadBalancerClass CR |
 
 排查：
@@ -458,3 +470,287 @@ kubectl -n envoy-gateway-system logs \
 ```
 
 若 Gateway listener 不叫 `http` 或不在 `default`，改 YAML 里 `name: <ns>/<gateway>/<listener>`。
+
+---
+
+### 7. 真实客户端 IP 透传给后端
+
+#### 7.1 现象与判定
+
+后端 nginx 日志里出现：
+
+```text
+10.244.215.79 - - [...] "POST /..." 200 ... "curl/7.81.0" "172.16.10.152"
+└ nginx 的连接来源 = Envoy Pod IP                          └ X-Forwarded-For = 节点 IP
+```
+
+说明 **Envoy 自己收到的源地址就已经是节点 IP** —— 数据面 Service 的
+`externalTrafficPolicy: Cluster` 让 kube-proxy 做了 SNAT，真实 IP 在网络层就丢了。
+这种情况下网关侧任何 XFF 配置都救不回来，必须先把源地址保留到 Envoy。
+
+#### 7.2 改哪里（两处，缺一不可）
+
+| 层 | 配置 | 作用 |
+|---|---|---|
+| L4 | `EnvoyProxy.spec.provider.kubernetes.envoyService.externalTrafficPolicy: Local` | kube-proxy 不 SNAT，Envoy 看到真实客户端 IP |
+| L4 | `provider.kubernetes.envoyDaemonSet`（替换 `envoyDeployment`） | Local 模式下**只有跑着 Envoy Pod 的节点才响应**，DaemonSet 保证每节点都有 |
+| L7 | 后端解析 XFF（见 7.4） | nginx `$remote_addr` / Java `getRemoteAddr()` 才会变成客户端 IP |
+
+⚠️ **数据面 Service 由 EG 托管**（`ownerReference` 指向 GatewayClass `eg`）：
+`kubectl patch svc envoy-default-eg-*` 会在下一次 reconcile 被改回 EnvoyProxy 声明的值。
+所以 `ensure-envoy-nodeport.sh` / `ensure-envoy-loadbalancer.sh` 只能用来临时纠正现网，
+**长期生效必须改 `eg-proxy.yaml`（或 `eg-proxy-loadbalancer.yaml`）再 apply**。
+
+⚠️ **`envoyService.patch` 会覆盖同名的结构化字段**（EG 先渲染结构化字段、再叠加 StrategicMerge）。
+现网踩过：一边写 `envoyService.externalTrafficPolicy: Local`，一边在 `patch.spec` 里写 `Cluster`，
+结果 Service 永远是 `Cluster`，改半天没效果。`type` 和 `externalTrafficPolicy` 都是一等字段，
+**不要再用 patch 表达**；已有 patch 的直接删掉：
+
+```bash
+kubectl -n envoy-gateway-system get envoyproxy eg-proxy -o yaml | grep -A6 'patch:'
+kubectl -n envoy-gateway-system patch envoyproxy eg-proxy --type json \
+  -p '[{"op":"remove","path":"/spec/provider/kubernetes/envoyService/patch"}]'
+```
+
+⚠️ **固定 VIP 的前提（MetalLB 官方文档）**：annotation 请求的 IP / 池必须与 Service 匹配，
+**不匹配时 Service 会一直 pending、拿不到 EXTERNAL-IP**（不是回退到自动分配）。
+`eg-proxy-loadbalancer.yaml` 里固定的是 `metallb.io/loadBalancerIPs: 172.16.10.250` + `metallb.io/address-pool: lan-pool`，
+与 [../metallb/ipaddresspool.yaml](../metallb/ipaddresspool.yaml) 的 `lan-pool`（只含 `172.16.10.250/32`）一致 → 现网 IP 不变。
+**以后扩池或换 IP 时，三处必须同步改**：IPAddressPool、本文件 annotation、以及 `LB_IP` 环境变量（ensure/diagnose 脚本用）。
+
+另外：MetalLB 0.11+ 起 `metallb.universe.tf/*` 前缀已废弃，仓库统一改用 `metallb.io/*`；
+不要再写 `spec.loadBalancerIP`（K8s 1.24 起废弃，且与 annotation 冲突会导致 pending）。
+
+#### 7.3 生效
+
+```bash
+# NodePort 方案用 eg-proxy.yaml；MetalLB LoadBalancer 方案用 eg-proxy-loadbalancer.yaml
+kubectl apply -f eg-proxy.yaml
+
+# 观察数据面重建（Deployment → DaemonSet 会重建 Pod，有短暂中断）
+kubectl -n envoy-gateway-system get pods -l app.kubernetes.io/component=proxy -o wide -w
+kubectl -n envoy-gateway-system get svc -o custom-columns=NAME:.metadata.name,TYPE:.spec.type,POLICY:.spec.externalTrafficPolicy
+```
+
+#### 7.4 后端侧解析 XFF（否则 `$remote_addr` 仍是 Envoy Pod IP）
+
+nginx（需要 `ngx_http_realip_module`，`nginx -V 2>&1 | grep -o realip` 确认）：
+
+```nginx
+# 只信任 Envoy Pod 网段；真实 IP 会写回 $remote_addr
+set_real_ip_from 10.244.0.0/16;
+real_ip_header   X-Forwarded-For;
+real_ip_recursive on;
+```
+
+Java / Spring Boot：
+
+```yaml
+server:
+  forward-headers-strategy: framework   # 启用 ForwardedHeaderFilter，解析 X-Forwarded-For/Proto
+```
+
+`.NET` 对应 `UseForwardedHeaders`（`KnownNetworks`/`KnownProxies` 要含 Pod 网段）。
+
+#### 7.5 切换前必须检查的影响点
+
+1. **只有跑 Envoy Pod 的节点会响应**（Local 语义）。用 DaemonSet 就没这问题；若坚持 Deployment，副本数要 ≥ 节点数且能铺满，否则未覆盖节点的 NodePort/VIP 流量会被丢弃。
+2. **MetalLB**：L2 模式下 VIP 只在「有 ready endpoint 的节点」上通告。speaker 必须与 Envoy Pod 同节点，否则 VIP 不通告 → 全站不可达。检查：
+   ```bash
+   kubectl -n metallb-system get pods -o wide
+   kubectl -n envoy-gateway-system get pods -l app.kubernetes.io/component=proxy -o wide
+   ```
+3. **切换瞬间会重置已建立的长连接**：HTTP keep-alive、WebSocket，以及下面这些 TCP 路由的数据库连接。放在维护窗口做。
+4. **TCP 路由不吃 XFF**：`15432`(PostgreSQL)、`6446`(MySQL Router)、`16446`、`17617` 这些是 L4 代理，
+   后端看到的源地址永远是 **Envoy Pod IP**（TCP 没有 XFF 这个概念）。要真实 IP 只能端到端 PROXY protocol：
+   - Envoy 侧：`ClientTrafficPolicy.spec.proxyProtocol`（见 [examples/clienttrafficpolicy-realip.yaml](examples/clienttrafficpolicy-realip.yaml)）
+   - 后端侧：PostgreSQL 需 `pg_hba` 里用 `host ... proxy_protocol_v2`（PG 12+）；MySQL 侧要先确认你们的版本/Router 是否支持 PROXY protocol v2，不支持就只能靠应用层日志或 DB 连接里的自定义账号区分来源。
+5. **HTTP/3（UDP 443-h3）**：客户端会重连，影响可忽略。
+6. **回程可能被 CNI masquerade**：flannel 对非 Pod 网段的回程做 SNAT，客户端会看到回包来自节点 IP——这不影响 Envoy 收到真实源地址，也不影响 XFF 正确性，属正常现象。
+
+#### 7.6 验证
+
+```bash
+# 从"第三方机器"（既不是 k8s 节点、也不是 Envoy 所在节点）发起，否则分不清是不是 SNAT
+curl -s https://<你的域名>/whoami-ish-path
+
+# 后端 nginx 日志最后一列（XFF）应变成真实客户端 IP
+tail -f /var/log/nginx/access.log
+
+# Envoy 自己的访问日志：downstream_remote_address 应为真实客户端 IP
+kubectl -n envoy-gateway-system logs -l app.kubernetes.io/component=proxy -c envoy --tail=20
+```
+
+#### 7.7 回滚
+
+`EnvoyProxy` 是数据面的唯一权威，回滚 = 恢复 CR（`rollout undo` 会被 EG 改回来）：
+
+```bash
+# 每次改 EnvoyProxy 前先备份
+kubectl -n envoy-gateway-system get envoyproxy eg-proxy -o yaml > /root/eg-proxy.$(date +%F-%H%M).bak.yaml
+# 回滚
+kubectl apply -f /root/eg-proxy.<时间>.bak.yaml
+```
+
+只想回退某一项时按路径删/改，别整份覆盖（现网可能有本仓库没有的字段）：
+
+```bash
+# 例：去掉固定 VIP 的 annotation
+kubectl -n envoy-gateway-system patch envoyproxy eg-proxy --type json \
+  -p '[{"op":"remove","path":"/spec/provider/kubernetes/envoyService/annotations"}]'
+```
+
+#### 7.8 ⚠️ 改数据面模板前：先验证 EG 渲染出的 bootstrap
+
+**踩过的坑（导致入口中断）**：给 `envoyDeployment` 加 `replicas` / `pod.topologySpreadConstraints` 后，
+EG 重新渲染 Envoy 的 `--config-yaml`，渲染结果里出现**裸 `@type:`（未加引号）**——
+`@` 是 YAML 保留字符，Envoy 启动即报：
+
+```text
+yaml-cpp: error at line 112, column 13: unknown token
+→ 新 Pod CrashLoopBackOff；旧 Pod 因模板没变仍在正常跑，问题被掩盖，改一次模板才爆
+```
+
+同时 `node.locality.zone` 从 `$(ENVOY_SERVICE_ZONE)` 变成了写死值，说明渲染路径确实变了。
+**EG v1.8.3～v1.8.6 的 release notes 里没有相关修复**，所以别指望小版本升级自动解决。
+
+因此约定：**任何会改动 Pod 模板的 EnvoyProxy 变更（replicas / pod.* / image / envoyDaemonSet），
+apply 前必须做下面的检查**：
+
+```bash
+# ① 备份 CR
+kubectl -n envoy-gateway-system get envoyproxy eg-proxy -o yaml > /root/eg-proxy.$(date +%F-%H%M).bak.yaml
+
+# ② 记录"当前模板是否合法"作为基线（下面两条都应无输出）
+kubectl -n envoy-gateway-system get deploy envoy-default-eg-e41e7b31 \
+  -o jsonpath='{.spec.template.spec.containers[0].args}' > /tmp/eg-args.base.txt
+grep -o '@type: type' /tmp/eg-args.base.txt; grep -o 'zone: "zone-[a-z]"' /tmp/eg-args.base.txt
+
+# ③ 改完后立刻用同样两条命令检查新模板；一旦有输出，立刻回滚 CR（见 7.7），不要等 Pod 崩
+
+# ④ apply 时盯 rollout，别用 --wait 之外就离开终端
+kubectl -n envoy-gateway-system get pods -l app.kubernetes.io/component=proxy -w
+```
+
+另外两个连带要求：
+
+- **镜像必须是节点能拉到的 starbucket 地址**（`eg-values.yaml` 已改成 starbucket 路径）。
+  现网数据面曾写死 `docker.io/envoyproxy/envoy:distroless-v1.38.0`，只在个别节点有缓存
+  → Pod 一旦重调度就 `ImagePullBackOff`。同步与探测方法见 7.3。
+- **临时用 `pod.nodeSelector` 把 Pod 钉在某节点只是止血手段**（依赖该节点的镜像缓存），
+  镜像问题解决后务必去掉，否则该节点故障 = 入口全断。
+
+#### 7.9 数据面多副本化：零中断分步升级（现网实操流程）
+
+目标：`单 Pod 钉在 n1` → `3 副本铺满 n1/n2/n3 + Local + 固定 VIP + starbucket 镜像`，全程不中断入口。
+
+**为什么可以零中断**：EG 生成的 Deployment 默认 `RollingUpdate`，`replicas=1~3` 时
+`maxUnavailable` 向下取整为 **0**、`maxSurge` 为 1 → **新 Pod Ready 之前旧 Pod 不会被删**。
+所以最坏情况是"滚动卡住、旧 Pod 继续服务"，不是断流。前提：**别手动 delete 现存的 Ready Pod**。
+
+```bash
+NS=envoy-gateway-system; DEP=envoy-default-eg-e41e7b31
+
+# ---- 阶段 0：基线与备份 ----
+kubectl -n $NS get envoyproxy eg-proxy -o yaml > /root/eg-proxy.GOLDEN.$(date +%F-%H%M).yaml
+kubectl -n $NS get deploy $DEP -o jsonpath='{.spec.template.spec.containers[0].args}' > /tmp/base-args.txt
+grep -c '@type: type' /tmp/base-args.txt          # 期望 0（当前模板合法，作为比对基线）
+kubectl -n $NS get pods -l app.kubernetes.io/component=proxy -o wide
+for p in 443 15432 6446 16446 17617; do nc -zv 172.16.10.250 $p; done
+
+# 校验函数与回滚函数（后面每步都用）
+chk(){ kubectl -n $NS get deploy $DEP -o jsonpath='{.spec.template.spec.containers[0].args}' \
+        | grep -c '@type: type'; }               # 必须输出 0
+rb(){  kubectl apply -f /root/eg-proxy.GOLDEN.*.yaml; }
+
+# ---- 阶段 1：先让 n2/n3 有这个镜像（不动 CR，零风险）----
+kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.containerRuntimeVersion}{"\n"}'
+for h in 172.16.10.152 172.16.10.153 172.16.10.158; do
+  echo -n "$h : "; ssh root@$h 'crictl images 2>/dev/null | grep -c "envoy.*distroless-v1.38.0"'
+done
+# 缺的节点二选一：
+#   A 推荐：把镜像推到 starbucket（见 7.3 探测），阶段 2 再把 CR image 换成 starbucket 地址
+#   B 应急：从有缓存的节点离线搬
+ssh root@172.16.10.152 'sudo ctr -n k8s.io images export /tmp/envoy.tar docker.io/envoyproxy/envoy:distroless-v1.38.0'
+scp root@172.16.10.152:/tmp/envoy.tar /tmp/
+for h in 172.16.10.153 172.16.10.158; do
+  scp /tmp/envoy.tar root@$h:/tmp/ && ssh root@$h 'sudo ctr -n k8s.io images import /tmp/envoy.tar && crictl images | grep -c "envoy.*distroless-v1.38.0"'
+done
+
+# ---- 阶段 2：一次只改一个字段 ----
+# ① 去 nodeSelector（模板变更 → 滚动；旧 Pod 会保留到新 Pod Ready）
+kubectl -n $NS patch envoyproxy eg-proxy --type json \
+  -p '[{"op":"remove","path":"/spec/provider/kubernetes/envoyDeployment/pod/nodeSelector"}]'
+chk                                    # 非 0 立即 rb
+kubectl -n $NS get pods -l app.kubernetes.io/component=proxy -o wide -w
+# 期望：新 Pod Running（可能仍在 n1），旧 Pod 随后被替换；期间 nc 443 持续通
+
+# ② 扩副本 1 → 3
+kubectl -n $NS patch envoyproxy eg-proxy --type merge \
+  -p '{"spec":{"provider":{"kubernetes":{"envoyDeployment":{"replicas":3}}}}}'
+chk
+kubectl -n $NS get pods -l app.kubernetes.io/component=proxy -o wide   # 3 个，尽量分 3 节点
+kubectl -n $NS get endpointslice -l kubernetes.io/service-name=$DEP    # endpoints 应含 3 个 IP
+
+# ③ 加打散（若 ② 后 Pod 没铺满节点才需要）
+kubectl -n $NS patch envoyproxy eg-proxy --type merge -p '{
+ "spec":{"provider":{"kubernetes":{"envoyDeployment":{"pod":{"topologySpreadConstraints":[
+   {"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"ScheduleAnyway",
+    "labelSelector":{"matchLabels":{"gateway.envoyproxy.io/owning-gateway-name":"eg"}}}]}}}}}'
+chk
+kubectl -n $NS get pods -l app.kubernetes.io/component=proxy -o wide
+
+# ④ 镜像切到 starbucket（长期正解；单独一步，回滚干净）
+kubectl -n $NS patch envoyproxy eg-proxy --type merge -p '{
+ "spec":{"provider":{"kubernetes":{"envoyDeployment":{"container":{
+   "image":"registry.cn-global.starbucket.com.cn/starbucket/docker.io/envoyproxy/envoy:distroless-v1.38.0"}}}}}}'
+chk
+kubectl -n $NS rollout status deploy $DEP --timeout=300s
+
+# ⑤ Service 侧收口（不改 Pod 模板，因此不滚动）：删 patch、结构化字段、新前缀 annotation
+kubectl -n $NS patch envoyproxy eg-proxy --type json -p '[
+  {"op":"remove","path":"/spec/provider/kubernetes/envoyService/patch"},
+  {"op":"replace","path":"/spec/provider/kubernetes/envoyService","value":{
+     "type":"LoadBalancer","externalTrafficPolicy":"Local",
+     "annotations":{"metallb.io/loadBalancerIPs":"172.16.10.250","metallb.io/address-pool":"lan-pool"}}}]'
+kubectl -n $NS get svc $DEP -o jsonpath='{"policy="}{.spec.externalTrafficPolicy}{"  ip="}{.status.loadBalancer.ingress[0].ip}{"\n"}'
+
+# ⑥ 加 PDB + 日志级别（⑥ 会滚动一次，放最后）
+kubectl apply -f - <<'EOF'
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: envoy-default-eg, namespace: envoy-gateway-system}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: proxy
+      app.kubernetes.io/managed-by: envoy-gateway
+      gateway.envoyproxy.io/owning-gateway-name: eg
+      gateway.envoyproxy.io/owning-gateway-namespace: default
+EOF
+kubectl -n $NS patch envoyproxy eg-proxy --type merge \
+  -p '{"spec":{"logging":{"level":{"default":"warn"}}}}'
+chk; kubectl -n $NS rollout status deploy $DEP --timeout=300s
+```
+
+**每步之间的入口验证**（滚动期间持续跑，确认没断）：
+
+```bash
+while true; do
+  printf '%s ' "$(date +%T)"
+  for p in 443 15432 6446; do nc -z -w2 172.16.10.250 $p >/dev/null && printf "%s=OK " "$p" || printf "%s=FAIL " "$p"; done
+  echo
+done
+```
+
+**多副本后的必测项（超融合环境特有）**：MetalLB L2 会让**多个节点同时用不同 MAC 应答同一个 VIP**。
+部分超融合/交换机的"端口安全 / MAC 限制 / ARP 防护"会丢包，表现为**时好时坏**。
+
+```bash
+# 从第三方机器连续访问，并逐个杀 Pod 验证 VIP 是否仍可达
+kubectl -n $NS delete pod <某个 envoy pod>
+curl -skI --resolve <域名>:443:172.16.10.250 https://<域名>/ | head -1
+```
+
+若出现丢包，解法是改用 **MetalLB BGP 模式**，或在超融合侧放开该虚拟端口的 MAC/ARP 学习限制。

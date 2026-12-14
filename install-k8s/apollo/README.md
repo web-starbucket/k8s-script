@@ -59,6 +59,32 @@ curl -fL -o apolloportaldb.sql \
   https://raw.githubusercontent.com/apolloconfig/apollo/v3.0.0/scripts/sql/profiles/mysql-default/apolloportaldb.sql
 ```
 
+### 2.1 创建数据库、用户和授权
+
+使用 Navicat 连接 `mysql-cluster.prod.svc.cluster.local:6446`（或从可访问的管理机通过安全隧道连接），以 MySQL 管理账号执行。下面密码均为占位符，替换为不同的强随机密码，不要直接照抄：
+
+```sql
+CREATE DATABASE IF NOT EXISTS ApolloPortalDB DEFAULT CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS ApolloConfigDB_DEV DEFAULT CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS ApolloConfigDB_GRAY DEFAULT CHARACTER SET utf8mb4;
+CREATE DATABASE IF NOT EXISTS ApolloConfigDB_PRO DEFAULT CHARACTER SET utf8mb4;
+
+CREATE USER IF NOT EXISTS 'apollo_portal'@'%' IDENTIFIED BY '<PORTAL强随机密码>';
+CREATE USER IF NOT EXISTS 'apollo_dev'@'%' IDENTIFIED BY '<DEV强随机密码>';
+CREATE USER IF NOT EXISTS 'apollo_gray'@'%' IDENTIFIED BY '<GRAY强随机密码>';
+CREATE USER IF NOT EXISTS 'apollo_prod'@'%' IDENTIFIED BY '<PROD强随机密码>';
+
+GRANT ALL PRIVILEGES ON ApolloPortalDB.* TO 'apollo_portal'@'%';
+GRANT ALL PRIVILEGES ON ApolloConfigDB_DEV.* TO 'apollo_dev'@'%';
+GRANT ALL PRIVILEGES ON ApolloConfigDB_GRAY.* TO 'apollo_gray'@'%';
+GRANT ALL PRIVILEGES ON ApolloConfigDB_PRO.* TO 'apollo_prod'@'%';
+FLUSH PRIVILEGES;
+```
+
+`CREATE USER IF NOT EXISTS` 遇到同名已有账号不会更新密码。若账号已存在且需要改密码，单独执行 `ALTER USER 'apollo_dev'@'%' IDENTIFIED BY '<新密码>';`（其他账号同理），再执行相应 `GRANT`。确认 MySQL Operator/Router 允许该用户 host 来源连接。Apollo 服务只连接 `prod` namespace 的读写 Service `mysql-cluster.prod.svc.cluster.local:6446`。
+
+### 2.2 导入 Apollo 表结构
+
 只对**新建的空数据库**导入。ConfigDB SQL 含 `DROP TABLE`，重导会清表。分别复制 SQL 并替换 schema 名：
 
 ```bash
@@ -80,7 +106,7 @@ SHOW TABLES FROM ApolloConfigDB_PRO;
 
 ## 3. 配置 Helm values
 
-将本目录四个 `values-*.yaml` 复制到部署机受保护目录，填写第 2 步对应的 DB 用户和密码：
+将本目录四个 `values-*.yaml` 复制到部署机受保护目录，填写第 2 步对应的 DB 用户和密码。当前连接读写 Service `mysql-cluster.prod.svc.cluster.local:6446` 配置 `allowPublicKeyRetrieval=true`（适用于 MySQL Router 使用 caching_sha2_password 的认证；该参数不替代 TLS，生产建议给 MySQL 客户端连接启用 TLS）：
 
 ```bash
 mkdir -p /opt/service/k8s-script/install-k8s/apollo

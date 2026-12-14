@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 确保 Gateway 数据面 Service：NodePort + externalTrafficPolicy=Cluster
+# 确保 Gateway 数据面 Service：NodePort + externalTrafficPolicy=Local（保留客户端真实 IP）
+# Cluster 会被 kube-proxy SNAT 成节点 IP，后端只能看到 172.16.10.x
 # 避免「只有某一个节点 IP:NodePort 能访问」
 # 用法（创建 Gateway 之后）:
 #   bash ensure-envoy-nodeport.sh
@@ -63,11 +64,13 @@ if [[ -z "${svc}" ]]; then
 fi
 ok "找到 Service: ${SYS_NS}/${svc}"
 
-step 3 3 "Patch → NodePort + externalTrafficPolicy=Cluster"
+step 3 3 "Patch → NodePort + externalTrafficPolicy=Local（保留客户端真实 IP）"
+# 注意：Service 由 EnvoyProxy(eg-proxy.yaml) 托管，EG 会按 CR 持续对齐；
+# 这里的 patch 只是立刻纠正现网，长期生效要改 EnvoyProxy 后 apply
 kubectl -n "${SYS_NS}" patch svc "${svc}" --type merge -p '{
   "spec": {
     "type": "NodePort",
-    "externalTrafficPolicy": "Cluster"
+    "externalTrafficPolicy": "Local"
   }
 }'
 ok "Service 已更新"
@@ -77,13 +80,16 @@ kubectl -n "${SYS_NS}" get svc "${svc}" -o wide
 TYPE="$(kubectl -n "${SYS_NS}" get svc "${svc}" -o jsonpath='{.spec.type}')"
 POLICY="$(kubectl -n "${SYS_NS}" get svc "${svc}" -o jsonpath='{.spec.externalTrafficPolicy}')"
 NODE_PORT="$(kubectl -n "${SYS_NS}" get svc "${svc}" -o jsonpath='{.spec.ports[0].nodePort}')"
+# Local 模式下只有跑着 Envoy Pod 的节点会响应 NodePort
+ENVOY_NODES="$(kubectl -n "${SYS_NS}" get pods -l 'app.kubernetes.io/component=proxy' -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{end}' 2>/dev/null | tr ' ' '\n' | sort -u | grep -v '^$' | tr '\n' ',')"
 
 kv "type" "${TYPE}"
 kv "externalTrafficPolicy" "${POLICY}"
 kv "nodePort" "${NODE_PORT}"
+kv "有 Envoy Pod 的节点" "${ENVOY_NODES}"
 
-if [[ "${TYPE}" != "NodePort" || "${POLICY}" != "Cluster" ]]; then
-  warn "配置未完全生效，请手动检查 Service"
+if [[ "${TYPE}" != "NodePort" || "${POLICY}" != "Local" ]]; then
+  warn "配置未完全生效：Local 才会保留客户端真实源 IP，Cluster 会被 SNAT 成节点 IP"
 fi
 
 done_ "配置完成" \

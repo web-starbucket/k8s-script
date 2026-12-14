@@ -1,0 +1,51 @@
+# 场景：Envoy Gateway 前面还有一层代理/LB（云 SLB、另一台 nginx、HAProxy 等）
+# 此时 Envoy 看到的源地址是那台代理，真实客户端 IP 只能从 X-Forwarded-For 取，
+# 必须显式告诉 Envoy「哪些来源可信」，否则它会把代理地址当成客户端。
+#
+# ⚠️ 本文件救不了 SNAT：
+#   节点 kube-proxy 的 SNAT（Service externalTrafficPolicy=Cluster）会把真实源 IP 从报文里
+#   彻底抹掉，XFF 里也不会有。那种情况请先改 eg-proxy.yaml：
+#   spec.provider.kubernetes.envoyService.externalTrafficPolicy: Local
+#
+# 字段层级已核对 EG v1.8.2 CRD：
+#   spec.clientIPDetection.xForwardedFor.{trustedCIDRs | numTrustedHops}   （二选一，且与 customHeader 互斥）
+#   spec.proxyProtocol                                                     （与 clientIPDetection 同级）
+#   注意：这个版本没有 spec.settings 这一层，写错层级会被 CRD 静默裁剪、策略完全不生效。
+apiVersion: gateway.networking.k8s.io/v1
+kind: ClientTrafficPolicy
+metadata:
+  name: eg-trust-proxy
+  namespace: default
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg
+      # 只作用于 https listener；删掉本行则整个 Gateway 生效
+      sectionName: https
+  clientIPDetection:
+    xForwardedFor:
+      # 方式一（推荐）：声明可信代理网段。
+      # 从右往左找第一个「不在可信网段内」的地址作为真实客户端 IP。
+      # 把下面换成你前置代理/负载均衡的实际源地址段（这里给的是示例）
+      trustedCIDRs:
+        - 172.16.10.0/24
+      # 方式二：按跳数从右往左取（与 trustedCIDRs 二选一，别同时写）
+      #   numTrustedHops: 1
+---
+# 备选：前置 LB 支持 PROXY protocol（携带原始源地址，TCP/TLS 都可靠，优于 XFF）
+# 前提：前置 LB 必须真的开启 send-proxy，否则 Envoy 握手不合法会直接断连。
+# 子字段用前请确认：kubectl explain clienttrafficpolicy.spec.proxyProtocol
+#
+# apiVersion: gateway.networking.k8s.io/v1
+# kind: ClientTrafficPolicy
+# metadata:
+#   name: eg-proxy-protocol
+#   namespace: default
+# spec:
+#   targetRefs:
+#     - group: gateway.networking.k8s.io
+#       kind: Gateway
+#       name: eg
+#   proxyProtocol:
+#     enabled: true

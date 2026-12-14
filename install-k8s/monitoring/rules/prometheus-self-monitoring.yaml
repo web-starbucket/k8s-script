@@ -1,0 +1,136 @@
+# Prometheus 自身健康告警（存储 IO / 采集失败 / 配置重载）
+#
+# 背景：出现过两次 TSDB 写 WAL 报 I/O error（rbd-nbd 卷客户端 IO 坏死），
+#      表现为 Grafana 无数据，但没有任何告警，靠人肉发现。
+#      这批规则的作用是把"存储层开始报错"和"采集在丢目标"提前推到 Alertmanager。
+#
+# 生效条件：config.yaml 已放开 ruleSelectorNilUsesHelmValues: false + ruleNamespaceSelector: {}
+# 应用：kubectl apply -f rules/prometheus-self-monitoring.yaml
+# 注意：alertmanager 的 route.group_by 含 severity，标签别乱改。
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: prometheus-self-monitoring
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: prometheus-self-monitoring
+    # 若以后改成 ruleSelector 限定标签，把这个 label 加进选择器
+spec:
+  groups:
+    - name: prometheus-storage.rules
+      interval: 30s
+      rules:
+        # WAL 写失败：本次故障最早的信号（卷 IO 一开始坏就会跳）
+        - alert: PrometheusWALWriteFailures
+          expr: |
+            increase(prometheus_tsdb_wal_writes_failed_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Prometheus WAL 写入失败（存储 IO 异常）"
+            description: >-
+              实例 {{ $labels.instance }} 最近 5 分钟 WAL 写入失败 {{ $value }} 次。
+              通常是对应 PVC 的后端卷出现 I/O error（rbd-nbd 会话坏死 / ext4 报错 / Ceph 阻塞），
+              指标仍在内存里但无法落盘。按 README 第 8 节「WAL input/output error」那条链定位，
+              恢复动作：scale sts prometheus-monitoring-prometheus --replicas=0 → 等 Pod 删除 →
+              ceph 侧 rbd status 确认无 watcher → --replicas=1（或直接 delete pod 触发重新 attach）。
+        # WAL 损坏：比写失败更严重，可能需要从备份恢复
+        - alert: PrometheusWALCorruptions
+          expr: |
+            increase(prometheus_tsdb_wal_corruptions_total[10m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Prometheus WAL 检测到损坏"
+            description: "WAL 出现损坏记录。若持续出现，准备用 VolSync 备份恢复或重建 TSDB。"
+        # 块加载（reload）失败：查询会缺数据
+        - alert: PrometheusTSDBReloadFailures
+          expr: |
+            increase(prometheus_tsdb_reloads_failures_total[15m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Prometheus TSDB 块加载失败"
+            description: "历史块 reload 失败，这段区间的查询会缺数据。检查卷状态与磁盘空间。"
+        # 配置重载失败：改 ServiceMonitor/Rule 后不生效，容易误判成"监控没采到"
+        - alert: PrometheusConfigReloadFailed
+          expr: |
+            prometheus_config_last_reload_successful == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Prometheus 配置重载失败"
+            description: "prometheus.yml 重载失败，仍在使用旧配置。查 prometheus-operator 日志与 CR 校验报错。"
+        # 存储逼近上限：retention.size 会先兜底，这里提前告警避免写满导致 I/O 错误
+        - alert: PrometheusStorageApproachingLimit
+          expr: |
+            prometheus_tsdb_storage_blocks_bytes > 38e9
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Prometheus TSDB 接近容量上限"
+            description: "已用 {{ $value | humanize1024 }}B。卷 50Gi，已配 retention.size=40GB 兜底；再涨会开始丢最早的数据。"
+
+    - name: prometheus-collection.rules
+      interval: 30s
+      rules:
+        # 采集失败目标数：直接对应"监控数据收集失败"
+        - alert: PrometheusScrapeTargetsDown
+          expr: |
+            count(up == 0) > 5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Prometheus 采集失败目标偏多（当前 {{ $value }} 个）"
+            description: >-
+              超过 5 个 target 采集失败。先看是不是集中在同一节点（节点级：kubelet/node-exporter 挂或该节点卷/网络异常）：
+              curl -s 'http://<prometheus>:9090/api/v1/targets' | python3 -c 'import sys,json;[print(t["labels"].get("node") or t["scrapeUrl"], t["health"], t.get("lastError","")[:100]) for t in json.load(sys.stdin)["data"]["activeTargets"] if t["health"]!="up"]'
+        # 采集成功率下跌（比绝对数量更稳，新增分区不会误报）
+        - alert: PrometheusScrapeCoverageLow
+          expr: |
+            (count(up == 1) / count(up) < 0.9) and (count(up) > 20)
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Prometheus 采集成功率低于 90%（当前 {{ $value | humanizePercentage }}）"
+            description: "大面积采集失败，通常是节点级网络、kubelet 证书轮换、或 Prometheus 自身过载/被限流。"
+        # Prometheus 自己不可用：整个监控链路断
+        - alert: PrometheusUnavailable
+          expr: |
+            absent(prometheus_build_info)
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Prometheus 自身不可用（无数据/无法查询）"
+            description: "查 Pod 状态与启动日志：kubectl -n monitoring logs prometheus-monitoring-prometheus-0 -c prometheus --tail=100"
+        # 卷被只读保护：ext4 出错时内核行为，是 IO 故障的前兆/伴生现象
+        - alert: VolumeMountedReadOnly
+          expr: |
+            node_filesystem_readonly{fstype="ext4"} == 1
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "节点 {{ $labels.instance }} 的卷被挂成只读（{{ $labels.device }}）"
+            description: "ext4 检测到错误后内核将文件系统置为只读。需 fsck / 换卷，注意别再往里写。"
+        # Pod 卡在挂载卷：nbds_max 耗尽、ceph 会话、secret 缺失都会表现为这个
+        - alert: PodStuckInVolumeMount
+          expr: |
+            kube_pod_container_status_waiting_reason{reason="ContainerCreating"} > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} 卡在 ContainerCreating 超 15 分钟"
+            description: >-
+              多为 PVC 挂载失败。排查：kubectl -n {{ $labels.namespace }} describe pod {{ $labels.pod }} | tail -30
+              常见原因：节点 nbd 设备耗尽（/sys/module/nbd/parameters/nbds_max）、节点缺 ceph-common、
+              rbd-nbd 会话坏死、csi-rbd-secret 缺失。

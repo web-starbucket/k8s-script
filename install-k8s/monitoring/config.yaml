@@ -185,6 +185,21 @@ kubePrometheus:
         registry: registry.cn-global.starbucket.com.cn/starbucket
         repository: quay.io/prometheus/prometheus
         tag: "v2.54.1"
+      # —— 启动参数（键名已核对 kps 65.8.1 prometheusSpec.additionalArgs，operator 传 --name=value）——
+      additionalArgs:
+        # WAL 压缩：少写 40~60% 的 WAL 字节。两次故障都是 /prometheus/wal 写不下去，
+        # 这是唯一能直接降低该卷 IO 压力的开关（默认 false）
+        - name: storage.tsdb.wal-compression
+          value: "true"
+        # 容量兜底：retention 只有 15d（时间维度），卷写满同样会导致 WAL/采集失败。
+        # 卷 50Gi，留 ~10Gi 给 WAL/chunks_head，先到 40GB 就开始丢最早的块
+        - name: storage.tsdb.retention.size
+          value: 40GB
+        # 保护自身：查询并发和超时收紧，避免一次大查询把 CPU 打满导致抓取被挤掉
+        - name: query.max-concurrency
+          value: "10"
+        - name: query.timeout
+          value: 2m
       storageSpec:
         volumeClaimTemplate:
           spec:
@@ -194,13 +209,15 @@ kubePrometheus:
             resources:
               requests:
                 storage: 50Gi
+      # 只提高 limits（防压缩/规则评估期被 CFS 限流、内存逼近上限被 OOM 杀）；
+      # requests 维持 500m/2Gi 不变，不额外占用调度预留
       resources:
         requests:
           cpu: 500m
           memory: 2Gi
         limits:
-          cpu: "2"
-          memory: 4Gi
+          cpu: "4"
+          memory: 8Gi
   prometheusOperator:
     enabled: true
     admissionWebhooks:
@@ -253,6 +270,36 @@ kubePrometheus:
     enabled: true
   kubelet:
     enabled: true
+    serviceMonitor:
+      # /metrics/probes 与本集群无关（GCE 探路指标），去掉 6 个无用 target
+      probes: false
+      # ⚠️ 这是「整体替换」不是「追加」：chart 默认的 drop 规则必须一起写全，
+      #    否则原本被丢弃的高基数序列会重新摄入
+      cAdvisorMetricRelabelings:
+        # —— chart 默认项（保留）——
+        - sourceLabels: [__name__]
+          action: drop
+          regex: 'container_cpu_(cfs_throttled_seconds_total|load_average_10s|system_seconds_total|user_seconds_total)'
+        - sourceLabels: [__name__]
+          action: drop
+          regex: 'container_fs_(io_current|io_time_seconds_total|io_time_weighted_seconds_total|reads_merged_total|sector_reads_total|sector_writes_total|writes_merged_total)'
+        - sourceLabels: [__name__]
+          action: drop
+          regex: 'container_memory_(mapped_file|swap)'
+        - sourceLabels: [__name__]
+          action: drop
+          regex: 'container_(file_descriptors|tasks_state|threads_max)'
+        # —— 新增：本集群用不到的噪声 ——
+        - sourceLabels: [__name__]
+          action: drop
+          regex: 'container_(last_seen|start_time|scrape_failures_total)'
+        - sourceLabels: [__name__]
+          action: drop
+          regex: 'container_spec_(cpu|memory|network|filesystem|oom).*'
+        # 只保留关心的 namespace 的容器级指标（新业务分区记得同步加进来，否则该分区没有容器监控）
+        - sourceLabels: [namespace]
+          action: keep
+          regex: 'kube-system|kube-public|default|monitoring|prod|gray|dev|test|volsync-system|calico-system|calico-apiserver|ceph-csi|envoy-gateway-system|cert-manager'
   coreDns:
     enabled: true
   kubeApiServer:

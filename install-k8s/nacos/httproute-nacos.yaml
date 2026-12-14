@@ -1,0 +1,42 @@
+# Nacos 3.x 通过 Envoy Gateway（default/eg 的 https listener）暴露控制台与管理 API。
+# Nacos 3.x 端口分工：8080 = 控制台 Web UI，8848 = /nacos/** API（客户端 SDK 与 admin）。
+# gRPC 9848/9849、Raft 7848 不是 HTTP，L7 网关无法承载；集群内 SDK 仍走
+#   nacos.prod.svc.cluster.local:8848 + 9848，不要用本域名。
+# 前提：DNS 把该域名解析到 eg 的 LB 地址；证书覆盖该域名（现有 *.obsbot.lan 通配符可覆盖）。
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: nacos
+  namespace: prod
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg
+      namespace: default
+      sectionName: https
+  hostnames:
+    - nacos.obsbot.lan
+  rules:
+    # 更具体的前缀必须排在前面：/nacos/** 走服务端 API 端口 8848
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /nacos
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: nacos
+          port: 8848
+          weight: 1
+    # 其余路径是控制台 UI（8080）
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: nacos
+          port: 8080
+          weight: 1

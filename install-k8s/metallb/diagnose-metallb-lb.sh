@@ -6,6 +6,7 @@ set -euo pipefail
 SYS_NS="envoy-gateway-system"
 SVC="${1:-envoy-default-eg-e41e7b31}"
 LB_IP="${LB_IP:-172.16.10.250}"
+LB_POOL="${LB_POOL:-lan-pool}"
 
 section() { echo; echo "======== $* ========"; }
 
@@ -22,13 +23,23 @@ if kubectl -n "${SYS_NS}" get svc "${SVC}" >/dev/null 2>&1; then
   kubectl -n "${SYS_NS}" get svc "${SVC}" -o wide
   echo
   kubectl -n "${SYS_NS}" get svc "${SVC}" -o jsonpath='  type={.spec.type} loadBalancerClass={.spec.loadBalancerClass} loadBalancerIP={.spec.loadBalancerIP}{"\n"}'
-  kubectl -n "${SYS_NS}" get svc "${SVC}" -o jsonpath='  annotation={.metadata.annotations.metallb\.universe\.tf/loadBalancerIPs}{"\n"}'
+  # MetalLB 0.11+ 用 metallb.io/* ；metallb.universe.tf/* 已废弃，两个都查一下避免看漏
+  kubectl -n "${SYS_NS}" get svc "${SVC}" -o jsonpath='  metallb.io/loadBalancerIPs={.metadata.annotations.metallb\.io/loadBalancerIPs}{"\n"}'
+  kubectl -n "${SYS_NS}" get svc "${SVC}" -o jsonpath='  metallb.io/address-pool={.metadata.annotations.metallb\.io/address-pool}{"\n"}'
+  kubectl -n "${SYS_NS}" get svc "${SVC}" -o jsonpath='  (legacy)metallb.universe.tf/loadBalancerIPs={.metadata.annotations.metallb\.universe\.tf/loadBalancerIPs}{"\n"}'
+  kubectl -n "${SYS_NS}" get svc "${SVC}" -o jsonpath='  ip-allocated-from-pool={.metadata.annotations.metallb\.io/ip-allocated-from-pool}{"\n"}'
   kubectl -n "${SYS_NS}" get svc "${SVC}" -o jsonpath='  EXTERNAL-IP={.status.loadBalancer.ingress[0].ip}{"\n"}'
+  kubectl -n "${SYS_NS}" get svc "${SVC}" -o jsonpath='  externalTrafficPolicy={.spec.externalTrafficPolicy}{"  （Local 才会保留客户端真实 IP）\n"}'
   lbclass="$(kubectl -n "${SYS_NS}" get svc "${SVC}" -o jsonpath='{.spec.loadBalancerClass}' 2>/dev/null || true)"
   if [[ -n "${lbclass}" ]]; then
     echo "  ⚠ loadBalancerClass=${lbclass} — MetalLB v0.14 无对应 CR 时会永远 pending"
-    echo "    修复: 应用无 loadBalancerClass 的 eg-proxy.yaml 后 delete svc 重建"
+    echo "    修复: 应用无 loadBalancerClass 的 eg-proxy-loadbalancer.yaml 后 delete svc 重建"
   fi
+  # Local 模式下必须有「本节点也有 Envoy Pod」的节点来应答 VIP
+  echo "  Envoy Pod 分布:"
+  kubectl -n "${SYS_NS}" get pods -l app.kubernetes.io/component=proxy -o wide --no-headers 2>/dev/null | awk '{print "    "$1" node="$7" ready="$2}'
+  echo "  MetalLB speaker 分布:"
+  kubectl -n metallb-system get pods -l component=speaker -o wide --no-headers 2>/dev/null | awk '{print "    "$1" node="$7" ready="$2}'
 else
   echo "Service 不存在"
 fi
@@ -44,7 +55,8 @@ metadata:
   name: metallb-lb-test
   namespace: default
   annotations:
-    metallb.universe.tf/loadBalancerIPs: "${LB_IP}"
+    metallb.io/loadBalancerIPs: "${LB_IP}"
+    metallb.io/address-pool: "${LB_POOL}"
 spec:
   type: LoadBalancer
   ports:
@@ -58,9 +70,9 @@ sleep 15
 kubectl get svc metallb-lb-test -n default -o wide || true
 test_ip="$(kubectl get svc metallb-lb-test -n default -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
 if [[ -n "${test_ip}" ]]; then
-  echo "✅ MetalLB 可分配 IP → 问题在 Envoy Service 配置（常见: loadBalancerClass）"
+  echo "✅ MetalLB 可分配 IP（拿到 ${test_ip}）→ 若正式 Service 仍 pending，问题在它自己的注解/池匹配"
 else
-  echo "❌ 测试 Service 也 pending → MetalLB 本身有问题，看 controller 日志"
+  echo "❌ 测试 Service 也 pending → 检查 ${LB_IP} 是否在 IPAddressPool 内、L2Advertisement 是否关联该池"
 fi
 kubectl delete svc metallb-lb-test -n default --ignore-not-found
 

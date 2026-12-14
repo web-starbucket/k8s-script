@@ -38,6 +38,7 @@
 |------|------|
 | `config.yaml` | **唯一业务配置**（存储、镜像、端口、Helm values） |
 | `install.sh` | 安装 / 升级 / 删除 / 重建 / 单装 Tempo |
+| `rules/prometheus-self-monitoring.yaml` | Prometheus 自身健康告警（存储 IO / 采集失败），**需单独 `kubectl apply`**（见 7.5） |
 | `README.md` | 本文档 |
 | `.generated/` | 脚本生成的临时清单（勿手改，重跑即覆盖） |
 
@@ -308,6 +309,70 @@ bash install.sh destroy      # ceph-rbd 模式：PVC 删除后 RBD 数据不可�
 
 NFS 模式的 PV 是 `Retain`，destroy 后数据仍在 NFS 目录。
 
+#### 7.5 Prometheus 自身调优（存储 IO / 采集稳定性）
+
+改动集中在两处，目的是降低「写 WAL 报 I/O error」的触发概率，并让这类故障**先告警、而不是等 Grafana 没数据才发现**。
+
+**① `config.yaml` → `kubePrometheus.prometheus.prometheusSpec`**
+
+| 配置 | 值 | 作用 |
+|---|---|---|
+| `additionalArgs: storage.tsdb.wal-compression` | `true` | WAL 压缩，少写 40~60% 字节 —— 直接降低故障卷的 IO 压力（**这是唯一能缓解 WAL 写失败概率的开关**） |
+| `additionalArgs: storage.tsdb.retention.size` | `40GB` | 容量兜底。原来只有 `retention: 15d`（按时间），卷被写满同样会导致 WAL/采集失败；两者取先到 |
+| `additionalArgs: query.max-concurrency` / `query.timeout` | `10` / `2m` | 防止一次大查询（或夜莺轮询）把 CPU 打满，导致抓取被挤掉 → 「监控数据收集失败」 |
+| `resources` | limits 4C/8Gi（**requests 保持 500m/2Gi 不变**） | 原 2C limit 会在压缩和规则评估期间被 CFS 限流；内存接近 limit 会被 OOM 杀掉重启并丢未落盘数据。只抬 limits、不动 requests，避免增加调度预留 |
+
+**② `rules/prometheus-self-monitoring.yaml`（新文件，独立 apply，不进 helm）**
+
+告警清单（`severity` 会进 `route.group_by`）：
+
+| 告警 | 级别 | 抓什么 |
+|---|---|---|
+| `PrometheusWALWriteFailures` | critical | **本次故障的最早信号**：WAL 写失败（卷 IO 坏了） |
+| `PrometheusWALCorruptions` | critical | WAL 损坏，可能要恢复备份 |
+| `PrometheusTSDBReloadFailures` | critical | 历史块加载失败 → 查询缺数据 |
+| `PrometheusConfigReloadFailed` | critical | 配置重载失败 → 改了 ServiceMonitor 不生效，最容易被误判成"没采到" |
+| `PrometheusStorageApproachingLimit` | warning | TSDB 逼近 40GB 兜底值 |
+| `PrometheusScrapeTargetsDown` / `...CoverageLow` | warning | 采集失败目标数 / 成功率 <90% —— 直接对应"监控数据收集失败" |
+| `PrometheusUnavailable` | critical | Prometheus 自身没了 |
+| `VolumeMountedReadOnly` | critical | ext4 出错被内核置只读（IO 故障的伴生现象） |
+| `PodStuckInVolumeMount` | warning | Pod 卡 ContainerCreating >15m（nbd 耗尽 / 缺 ceph-common / 卷挂不上） |
+
+**生效命令**
+
+```bash
+cd /opt/service/k8s-script/install-k8s/monitoring
+bash install.sh gen
+helm -n monitoring upgrade kube-prometheus prometheus-community/kube-prometheus-stack \
+  -n monitoring --version 65.8.1 --skip-crds -f .generated/kube-prometheus.yaml \
+  --timeout 45m --wait=false
+
+kubectl apply -f rules/prometheus-self-monitoring.yaml
+```
+
+⚠️ **改 prometheusSpec 会让 Prometheus StatefulSet 滚动重启**，RWO 卷要 detach/attach —— 与本次 I/O 故障同源的风险动作。所以：**低峰执行，且先确认当天备份成功**：
+
+```bash
+kubectl -n monitoring get replicationsource prometheus-restic-backup \
+  -o jsonpath='{.status.lastSyncTime}{"  "}{.status.lastSyncDuration}{"\n"}'
+```
+
+**验证参数真的生效**（`/api/v1/status/flags` 是 Prometheus 自带的，最可靠）
+
+```bash
+P=http://<节点IP>:30390
+curl -s $P/api/v1/status/flags | python3 -c 'import sys,json;d=json.load(sys.stdin);[print(f"  {k} = {d[k]}") for k in sorted(d) if "wal-compression" in k or "retention" in k or "max-concurrency" in k or "query.timeout" in k]'
+curl -s $P/api/v1/query --data-urlencode 'query=prometheus_tsdb_head_series' | python3 -c 'import sys,json;print("活跃序列:",json.load(sys.stdin)["data"]["result"][0]["value"][1])'
+curl -s "$P/api/v1/rules" | python3 -c 'import sys,json;[print(g["name"]) for r in json.load(sys.stdin)["data"]["groups"] for g in [r]] ' 2>/dev/null | grep -E 'prometheus-(storage|collection)'
+```
+
+**回滚**：把 `additionalArgs`/`resources`/`kubelet.serviceMonitor` 三段删掉 → `bash install.sh gen` → 重跑上面的 `helm upgrade`；告警 `kubectl delete -f rules/prometheus-self-monitoring.yaml`。
+
+**两个必须知道的副作用**
+
+1. `cAdvisorMetricRelabelings` 里的 `namespace` **keep 白名单**：不在名单里的分区**没有容器级指标**（CPU/内存面板会是空）。新增分区（如 `staging`）必须同步加进这个正则。
+2. helm 的列表值是**整体替换**——`cAdvisorMetricRelabelings` 会把 chart 默认的 drop 规则顶掉，所以文件里已经把默认项一并写上了；以后升级 chart 记得比对默认列表有没有变化。
+
 ---
 
 ### 8. 故障排查
@@ -327,6 +392,10 @@ NFS 模式的 PV 是 `Retain`，destroy 后数据仍在 NFS 目录。
 | Grafana init `chown: Operation not permitted`（仅 NFS 模式） | NFS 不支持容器内 chown；保持 `initChownData.enabled: false` 并预 chown 472:472 |
 | x-trace-id 响应头为空 | EG 未开 tracing：apply `../gateway-api/eg-proxy.yaml`（telemetry.tracing → tempo:4317）+ `examples/envoypatch-echo-request-id.yaml`；patch Programmed=False 报 `unknown field "mutations"` 是 http_filters 下标打错（见该文件头注释） |
 | Alertmanager 配置不生效（receivers 全是 null） | 开了 `alertmanagerConfigSelector` 后 Pod 挂的是 operator 生成的 `alertmanager-*-generated` secret，不是 chart 的 base secret；operator 日志若报 `undefined receiver "null" used in route`：`receivers` 列表覆盖了 chart 默认（helm 列表是整体替换），默认 Watchdog 路由引用的 `null` 接收器没了——在 receivers 里补 `- name: "null"` |
+| Prometheus 报 `write /prometheus/wal/xxxx: input/output error`、`readdirent /prometheus/wal: I/O error`，Grafana 断数据 | **是卷层 I/O 故障，不是 Prometheus 配置问题**。按这条链定位（别再猜容量）：<br>① `kubectl -n monitoring get pod prometheus-monitoring-prometheus-0 -o wide` 定节点<br>② 该节点 `dmesg -T \| grep -iE 'EXT4-fs error\|nbd[0-9]+\|I/O error'` —— 只有单设备报错=客户端级；多设备=节点级<br>③ `ceph df` + `ceph health detail` + `ceph pg dump_stuck inactive`（本次实测 HEALTH_OK、9% 使用率，**排除容量/PG**）<br>④ 算对象号验证数据是否真坏：`printf '0x%x\n' $((<sector>*512>>22))` → `rados -p kubernetes stat rbd_data.<id>.000000000000<idx>` + `get`；**能读出来就说明数据完好**，是 rbd-nbd 客户端会话坏死<br>⑤ `rbd status kubernetes/<image>` 看 watcher 数量（>1 = 双挂；`imageFeatures` 只有 `layering` 时不会报错而是静默损坏）<br>⑥ 恢复：`scale sts --replicas=0` → 等 Pod 删除 → `rbd status` 为空 → `--replicas=1`（换节点也会重新 attach） |
+| Grafana 面板没数据但 Pod `Running`、无重启 | 先分「采不到」还是「写不进」：查 `up` 数量（`count(up==0)`）、Prometheus 日志有无 WAL `input/output error`、`prometheus_config_last_reload_successful`（配置重载失败会静默用旧配置）。已配 `rules/prometheus-self-monitoring.yaml` 会自动告警 |
+| Pod 卡 `ContainerCreating`，节点日志 `rbd-nbd: no free device` | 该节点 nbd 设备耗尽（默认 `nbds_max=16`，每个 RWO 卷占 1 个）。已下发 `/etc/modprobe.d/nbd.conf`（`nbds_max=64`）与 `/etc/modules-load.d/nbd.conf`，**需重载模块/重启节点生效**（模块在用时 `rmmod` 会 busy，属正常） |
+| 卷被置只读（`node_filesystem_readonly` 告警） | ext4 出错后内核保护行为。别再写，走 `rbd map` + `e2fsck -f` 修复；修复前先 `rbd copy`/快照保护，并确认当天备份成功 |
 
 常用排查命令：
 

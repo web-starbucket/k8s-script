@@ -6,7 +6,7 @@ configdb:
   dbName: ApolloConfigDB_DEV
   userName: apollo_dev
   password: CHANGE_ME
-  connectionStringProperties: characterEncoding=utf8&useSSL=false
+  connectionStringProperties: characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true
   service:
     enabled: false
 configService:

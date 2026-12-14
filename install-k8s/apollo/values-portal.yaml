@@ -13,7 +13,7 @@ portaldb:
   dbName: ApolloPortalDB
   userName: apollo_portal
   password: REPLACE_WITH_APOLLO_PORTAL_DB_PASSWORD
-  connectionStringProperties: characterEncoding=utf8&useSSL=false
+  connectionStringProperties: characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true
 config:
   profiles: "github,auth"
   # K8s namespaces dev/gray/prod map to Apollo logical envs DEV/UAT/PRO.

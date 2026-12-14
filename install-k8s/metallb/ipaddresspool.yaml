@@ -1,6 +1,7 @@
 # L2 地址池：给 Gateway LoadBalancer 用
 # 不要用 172.16.10.100（那是 kube-apiserver keepalived VIP）
-# 改地址：同时改本文件 + gateway-api/eg-proxy-loadbalancer.yaml 里的 metallb.universe.tf/loadBalancerIPs
+# 改地址：同时改本文件 + gateway-api/eg-proxy-loadbalancer.yaml 的
+#          envoyService.annotations["metallb.io/loadBalancerIPs"]（旧前缀 metallb.universe.tf 已废弃）
 apiVersion: metallb.io/v1beta1
 kind: IPAddressPool
 metadata:

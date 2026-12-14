@@ -1,17 +1,41 @@
-# 数据面 Envoy 镜像 + 裸机 NodePort（externalTrafficPolicy=Cluster）
+# 数据面 Envoy（GatewayClass eg 的 parametersRef 指向本对象）+ 裸机 NodePort
+#
+# ⚠️⚠️ 本文件与 eg-proxy-loadbalancer.yaml 是**同一个对象** EnvoyProxy/envoy-gateway-system/eg-proxy
+#      的两套写法，只有 envoyService.type 不同（NodePort ↔ LoadBalancer）。
+#      两者只能二选一 apply，后 apply 的会覆盖现网。
+#      线上当前用的是 **LoadBalancer + MetalLB VIP 172.16.10.250**：
+#        验证：kubectl -n envoy-gateway-system get envoyproxy eg-proxy -o jsonpath='{.spec.provider.kubernetes.envoyService}{"\n"}'
+#      若误 apply 本文件，数据面 Service 会变回 NodePort、MetalLB 停止通告 VIP
+#      → 所有 https://*.obsbot.lan 入口中断。要用本文件必须同时改回 DNS/VIP 方案。
+#
 # 默认官方镜像；私有仓可 export IMAGE_REGISTRY=registry.example.com/myproj 后由 install-eg.sh 替换
 # 改 LoadBalancer / MetalLB 见 README「可选：改成 MetalLB」和 eg-proxy-loadbalancer.yaml
 #
-# telemetry.tracing：开 OTLP 后 %TRACE_ID% 才有值（x-trace-id patch 依赖此项）
+# ── 真实客户端 IP（改动说明）──────────────────────────────────────────
+# externalTrafficPolicy=Local：kube-proxy 不做 SNAT，Envoy 直接看到客户端真实源地址，
+#   转发时写入 X-Forwarded-For。（CRD 默认值本来就是 Local）
+#   之前这里是 Cluster → 后端拿到的 XFF 是「接收流量那台节点的 IP」（如 172.16.10.152），
+#   真实 IP 在网络层就被丢掉了，网关侧任何 XFF 配置都救不回来。
+# ⚠️ Local 的硬性前提：「没有跑 Envoy Pod 的节点不会响应 NodePort 流量」（直接丢弃）
+#   → 用 envoyDeployment.replicas = worker 节点数 + topologySpreadConstraints 打散保证覆盖。
+#   想让 VIP/NodePort 在任何节点都稳定响应，DaemonSet 更彻底，但 EG 1.8 不会原地把已存在的
+#   Deployment 迁移成 DaemonSet，需要删除并重建 Gateway 让 EG 重新生成 infra（一次入口中断）。
+#
+# ── telemetry.tracing ─────────────────────────────────────────────
+# 开 OTLP 后 %TRACE_ID% 才有值（x-trace-id 响应头 patch 依赖此项）
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata:
   name: eg-proxy
   namespace: envoy-gateway-system
 spec:
+  # 与线上一致：不写则 Envoy 默认 info，访问/连接日志量明显增大
+  logging:
+    level:
+      default: warn
   telemetry:
     tracing:
-      samplingRate: 100
+      samplingRate: 100          # 排障可 100；生产建议 1～10
       provider:
         type: OpenTelemetry
         backendRefs:
@@ -21,17 +45,35 @@ spec:
   provider:
     type: Kubernetes
     kubernetes:
+      # ⚠️ 改这里（replicas / pod.* / image）会让 EG 重新渲染 Envoy 的 --config-yaml bootstrap。
+      #    现网踩过：渲染出的 bootstrap 含裸 `@type:`（未加引号）→ 新 Pod CrashLoopBackOff
+      #    （yaml-cpp: unknown token），而旧 Pod 因模板未变一直正常，问题被掩盖。
+      #    动模板前先按 README 7.8 验证渲染结果合法。
       envoyDeployment:
         container:
-          image: docker.io/envoyproxy/envoy:distroless-v1.38.0
+          # 必须走 starbucket，且路径与 install-eg.sh 约定一致：
+          #   ${IMAGE_REGISTRY}/${EG_IMAGE_SOURCE}/envoyproxy/envoy:<tag>
+          # 现网数据面曾写死 docker.io/*，只在个别节点有缓存 → 换节点即 ImagePullBackOff
+          image: registry.cn-global.starbucket.com.cn/starbucket/docker.m.daocloud.io/envoyproxy/envoy:distroless-v1.38.0
+        # 多副本 + 打散（Local 模式下建议每节点都有 Pod）；启用前先做 bootstrap 验证
+        # replicas: 3
+        # pod:
+        #   topologySpreadConstraints:
+        #     - maxSkew: 1
+        #       topologyKey: kubernetes.io/hostname
+        #       whenUnsatisfiable: ScheduleAnyway
+        #       labelSelector:
+        #         matchLabels:
+        #           gateway.envoyproxy.io/owning-gateway-name: eg
+        # 想让 master 也响应 NodePort 时加 tolerations：
+        # pod:
+        #   tolerations:
+        #     - key: node-role.kubernetes.io/control-plane
+        #       operator: Exists
+        #       effect: NoSchedule
       envoyService:
         type: NodePort
-        patch:
-          type: StrategicMerge
-          value:
-            spec:
-              type: NodePort
-              externalTrafficPolicy: Cluster
+        externalTrafficPolicy: Local
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass

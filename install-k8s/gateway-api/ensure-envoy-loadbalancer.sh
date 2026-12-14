@@ -53,16 +53,18 @@ wait_for_data_plane_svc() {
 
 patch_svc_lb() {
   local name="$1"
-  # MetalLB: 只能二选一。用 annotation 指定 VIP，不要再写 spec.loadBalancerIP
+  # MetalLB 0.11+ 用 metallb.io/* 前缀（metallb.universe.tf/* 已废弃）；只能二选一：
+  # 用 annotation，不要再写 spec.loadBalancerIP（K8s 1.24+ 已废弃，且与 annotation 冲突）
   kubectl -n "${SYS_NS}" patch svc "${name}" --type merge -p "{
     \"metadata\": {
       \"annotations\": {
-        \"metallb.universe.tf/loadBalancerIPs\": \"${LB_IP}\"
+        \"metallb.io/loadBalancerIPs\": \"${LB_IP}\",
+        \"metallb.io/address-pool\": \"${LB_POOL:-lan-pool}\"
       }
     },
     \"spec\": {
       \"type\": \"LoadBalancer\",
-      \"externalTrafficPolicy\": \"Cluster\"
+      \"externalTrafficPolicy\": \"Local\"
     }
   }"
   local lbip

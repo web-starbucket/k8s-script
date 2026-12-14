@@ -41,7 +41,7 @@ IMAGES=(
   "ratelimit:fe26676d"
 )
 
-banner "同步镜像到私有仓库" "${PRIVATE_REGISTRY}/<name>:<tag>"
+banner "同步镜像到私有仓库" "${PRIVATE_REGISTRY}/\${EG_IMAGE_SOURCE}/envoyproxy/<name>:<tag>（默认 EG_IMAGE_SOURCE=docker.m.daocloud.io）"
 
 need docker
 tip "请先 docker login 到你的私有仓库"
@@ -53,7 +53,10 @@ idx=0
 total="${#IMAGES[@]}"
 for name_tag in "${IMAGES[@]}"; do
   idx=$((idx + 1))
-  dest="${PRIVATE_REGISTRY}/${name_tag}"
+  # 目标路径必须与 install-eg.sh / eg-proxy-*.yaml 一致，否则 EG 拉不到：
+  #   ${IMAGE_REGISTRY}/${EG_IMAGE_SOURCE}/envoyproxy/<name>:<tag>
+  EG_IMAGE_SOURCE="${EG_IMAGE_SOURCE:-docker.m.daocloud.io}"
+  dest="${PRIVATE_REGISTRY%/}/${EG_IMAGE_SOURCE}/envoyproxy/${name_tag}"
   mirror="${DAO_MIRROR}/envoyproxy/${name_tag}"
   official="docker.io/envoyproxy/${name_tag}"
 

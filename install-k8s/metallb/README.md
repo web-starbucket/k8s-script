@@ -126,7 +126,7 @@ curl -sI http://172.16.10.250/
 改 VIP 要**同时**改三处为同一个 IP，否则要么分配失败，要么分到池外地址：
 
 1. `ipaddresspool.yaml` 的 `spec.addresses`
-2. `../gateway-api/eg-proxy-loadbalancer.yaml` 的 annotation `metallb.universe.tf/loadBalancerIPs`
+2. `../gateway-api/eg-proxy-loadbalancer.yaml` 的 annotation `metallb.io/loadBalancerIPs`
 3. 环境变量 `LB_IP`（跑 `ensure-envoy-loadbalancer.sh` / `diagnose-metallb-lb.sh` 时传）
 
 ```bash
@@ -205,7 +205,7 @@ kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-
 | 现象 | 原因 | 处理 |
 |------|------|------|
 | `EXTERNAL-IP` 一直 `<pending>`，Service 上有 `loadBalancerClass` | MetalLB v0.14 原生 manifest **没有** `LoadBalancerClass` CR；该字段 K8s 也**不允许事后修改** | apply 不带该字段的 `eg-proxy-loadbalancer.yaml`，再 `kubectl -n envoy-gateway-system delete svc <name>` 让 EG 重建（`ensure-envoy-loadbalancer.sh` 会自动做） |
-| `pending`，controller 日志报分配冲突 | 同时写了 `spec.loadBalancerIP` 与 annotation `metallb.universe.tf/loadBalancerIPs` | 只保留 annotation；`ensure-envoy-loadbalancer.sh` 检测到 `spec.loadBalancerIP` 会主动移除 |
+| `pending`，controller 日志报分配冲突 | 同时写了 `spec.loadBalancerIP` 与 annotation `metallb.io/loadBalancerIPs` | 只保留 annotation；`ensure-envoy-loadbalancer.sh` 检测到 `spec.loadBalancerIP` 会主动移除 |
 | `pending`，日志提示地址不在池内 | 改了 VIP 没重新 apply `ipaddresspool.yaml`，或 annotation 与池不一致 | `kubectl apply -f ipaddresspool.yaml` 后重跑 `ensure-envoy-loadbalancer.sh` |
 | 分到 IP 但 `curl` 不通 | IP 与局域网已有主机冲突；交换机过滤免费 ARP；节点防火墙拦截；客户端不在同一二层 | `ping` / `arping` 确认占用与宣告；检查节点 `iptables`、云主机安全组；确认客户端与节点同网段 |
 | 只有部分节点能通 VIP | L2 模式下 VIP 只挂在一个节点（正常） | 若要求多点宣告 / ECMP，需改用 BGP 模式 |
@@ -301,7 +301,7 @@ kubectl get ns metallb-system -o json \
 ### 不要做的事
 
 - 不要把 `172.16.10.100`（kube-apiserver Keepalived VIP）放进地址池，也不要用节点真实 IP `.114~.117`
-- 不要同时写 `spec.loadBalancerIP`（K8s 1.24 起已废弃）和 annotation `metallb.universe.tf/loadBalancerIPs`
+- 不要同时写 `spec.loadBalancerIP`（K8s 1.24 起已废弃）和 annotation `metallb.io/loadBalancerIPs`
 - 不要给 Service 加 `loadBalancerClass: metallb`（v0.14 原生 manifest 无此 CR，会永远 pending 且该字段不可事后修改）
 - 不要选局域网内已被占用的 IP；改 IP 前先 `ping` 确认不通
 - 不要在客户端与节点跨二层网络时期望 L2 生效（要么同网段，要么改 BGP）

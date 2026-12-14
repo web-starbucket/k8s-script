@@ -1,11 +1,15 @@
-# Envoy Gateway v1.8.2 Helm values（官方镜像）
-# 私有仓请自行改 image，或安装前设置 IMAGE_REGISTRY
+# Envoy Gateway v1.8.2 Helm values（starbucket 私有仓）
+# 注意：三个镜像都必须是节点可拉取的 starbucket 地址（docker.io 原址会在重调度时 ImagePullBackOff）
 # 配套: Gateway API CRD v1.5.1，K8s 1.33
 global:
+  # 路径约定必须与 install-eg.sh 一致：
+  #   ${IMAGE_REGISTRY}/${EG_IMAGE_SOURCE}/envoyproxy/<name>:<tag>
+  #   默认 IMAGE_REGISTRY=registry.cn-global.starbucket.com.cn/starbucket，EG_IMAGE_SOURCE=docker.m.daocloud.io
   images:
     envoyGateway:
-      image: docker.io/envoyproxy/gateway:v1.8.2
+      image: registry.cn-global.starbucket.com.cn/starbucket/docker.m.daocloud.io/envoyproxy/gateway:v1.8.2
     envoyProxy:
-      image: docker.io/envoyproxy/envoy:distroless-v1.38.0
+      # 数据面镜像；docker.io 原址只在个别节点有缓存 → 重调度必 ImagePullBackOff
+      image: registry.cn-global.starbucket.com.cn/starbucket/docker.m.daocloud.io/envoyproxy/envoy:distroless-v1.38.0
     ratelimit:
-      image: docker.io/envoyproxy/ratelimit:1e50889b
+      image: registry.cn-global.starbucket.com.cn/starbucket/docker.m.daocloud.io/envoyproxy/ratelimit:1e50889b

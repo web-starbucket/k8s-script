@@ -1,18 +1,34 @@
-# 可选：数据面改为 MetalLB LoadBalancer（默认 VIP 172.16.10.250）
-# 不要与 API VIP 172.16.10.100 冲突
-# 先 bash ../metallb/install-metallb.sh，再 bash ensure-envoy-loadbalancer.sh
-# MetalLB 不允许同时写 spec.loadBalancerIP 和 metallb.universe.tf/loadBalancerIPs
+# 数据面 MetalLB LoadBalancer —— 本集群生效方案（配合 ../metallb/install-metallb.sh）
 #
-# telemetry.tracing：数据面开 OTLP，%TRACE_ID% / x-trace-id 才有值（需集群里有 Tempo）
+# ⚠️⚠️ 本文件与 eg-proxy.yaml 是**同一个对象** EnvoyProxy/envoy-gateway-system/eg-proxy
+#      的两套写法（LoadBalancer ↔ NodePort），只能二选一，后 apply 的覆盖现网。
+#      误 apply eg-proxy.yaml 会把数据面 Service 改回 NodePort、MetalLB 停止通告 VIP
+#      → 所有 https://*.obsbot.lan 入口中断。
+#
+# ⚠️⚠️ **不要一次性 apply 本文件到未多副本化的现网**（本文件是"终态目标"）。
+#      本文件同时改了 replicas / pod.* / image / annotations —— 一次 apply 会让 EG
+#      重新渲染整个 Envoy 模板，现网就因此炸过：渲染出的 bootstrap 出现裸 `@type:`
+#      （YAML 保留字符未加引号）→ 新 Pod `yaml-cpp: unknown token` CrashLoopBackOff。
+#      正确做法：按 README **7.9 分步升级流程**，一次只改一个字段、每步校验引号后再继续。
+#
+# 其它约束：
+#   - VIP 由 lan-pool 提供（当前只含 172.16.10.250/32），固定值与现网一致 → 地址不变。
+#   - annotation 用新前缀 metallb.io/*；请求的 IP/池不匹配时 Service 会一直 pending。
+#   - 不要写 spec.loadBalancerIP（K8s 1.24+ 废弃，与 annotation 冲突）。
+#   - 不要用 envoyService.patch：patch 后叠加会覆盖结构化字段（线上踩过 Local 被压成 Cluster）。
+#   - 不要与 envoyDaemonSet 并存（CRD 有 CEL 校验，且混用把 EG 推进异常渲染分支）。
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata:
   name: eg-proxy
   namespace: envoy-gateway-system
 spec:
+  logging:
+    level:
+      default: warn          # 不写会退到 info，访问/连接日志量明显增大
   telemetry:
     tracing:
-      # 排障可先 100；生产建议 1～10
+      # 排障期保持 100（x-trace-id 依赖采样命中）；稳定后可降到 10~20，别用 1~5
       samplingRate: 100
       provider:
         type: OpenTelemetry
@@ -24,18 +40,41 @@ spec:
     type: Kubernetes
     kubernetes:
       envoyDeployment:
+        replicas: 3                                  # = worker 节点数，配合 Local 每节点都能应答
         container:
-          image: docker.io/envoyproxy/envoy:distroless-v1.38.0
+          # 必须走 starbucket，且路径与 install-eg.sh 约定一致：
+          #   ${IMAGE_REGISTRY}/${EG_IMAGE_SOURCE}/envoyproxy/envoy:<tag>
+          # 写成 starbucket/docker.io/envoyproxy/... 会因仓库里没这个路径而 ImagePullBackOff
+          image: registry.cn-global.starbucket.com.cn/starbucket/docker.m.daocloud.io/envoyproxy/envoy:distroless-v1.38.0
+        pod:
+          topologySpreadConstraints:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway      # 用 ScheduleAnyway：硬约束 DoNotSchedule 会卡住调度
+              labelSelector:
+                matchLabels:
+                  gateway.envoyproxy.io/owning-gateway-name: eg
       envoyService:
         type: LoadBalancer
+        externalTrafficPolicy: Local                 # 保留客户端真实源 IP（CRD 默认值即 Local）
         annotations:
-          metallb.universe.tf/loadBalancerIPs: "172.16.10.250"
-        patch:
-          type: StrategicMerge
-          value:
-            spec:
-              type: LoadBalancer
-              externalTrafficPolicy: Cluster
+          metallb.io/loadBalancerIPs: "172.16.10.250"
+          metallb.io/address-pool: lan-pool
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: envoy-default-eg
+  namespace: envoy-gateway-system
+  # 自愿中断（节点 drain/维护）时至少保留 1 个数据面 Pod，避免入口被打空
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: proxy
+      app.kubernetes.io/managed-by: envoy-gateway
+      gateway.envoyproxy.io/owning-gateway-name: eg
+      gateway.envoyproxy.io/owning-gateway-namespace: default
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass

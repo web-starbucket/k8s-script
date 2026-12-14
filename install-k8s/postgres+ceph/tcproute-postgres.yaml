@@ -8,19 +8,25 @@
 # 2) kubectl apply -f tcproute-postgres.yaml
 # 3) cd ../gateway-api && bash ensure-envoy-nodeport.sh
 #
+---
 apiVersion: gateway.networking.k8s.io/v1alpha2
 kind: TCPRoute
 metadata:
-  name: postgres
-  namespace: default
+  name: prod-postgres-route
+  namespace: prod
 spec:
   parentRefs:
-    - name: eg
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: eg
       namespace: default
-      sectionName: postgres
+      sectionName: prod-postgres
   rules:
     - backendRefs:
-        - name: postgres
-          namespace: default
+        - group: ''
+          kind: Service
+          name: postgres-rw
           port: 5432
           weight: 1
+
+
